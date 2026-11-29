@@ -54,26 +54,10 @@ def ensure_materialized_view(
     cluster_by: Optional[Tuple[str, ...]] = None,
     comment: Optional[str] = None,
 ) -> None:
-    """Create a materialized view the first time it doesn't exist; otherwise just refresh it.
+    """Creates or refreshes a materialized view.
 
-    The DDL (`CREATE MATERIALIZED VIEW ... AS SELECT ...`) only runs once, the first
-    time this MV is built — every later gold run finds the object already exists and
-    issues a plain `REFRESH MATERIALIZED VIEW` instead. This matters because
-    redefining an MV's DDL on every run (`CREATE OR REPLACE`) can make Databricks
-    treat it as a new object and discard whatever incremental-refresh state it was
-    tracking, which would silently turn every refresh back into a full recompute —
-    the opposite of what an MV is for. Refresh-only runs let that incremental state
-    persist across runs for the MVs that can actually use it (the additive
-    aggregates); the window-function-driven Task 2 chain still fully recomputes on
-    every refresh regardless, since `PERCENT_RANK()` over the whole catalog has no
-    incremental form to preserve.
-
-    Caveat this trades away: because the CREATE only fires once, changing an MV's
-    `select_sql`/`cluster_by`/`comment` in this file does **not** retroactively
-    change an MV that already exists — a plain pipeline run keeps refreshing the
-    old definition forever. Apply a changed definition by dropping the MV once
-    (`DROP MATERIALIZED VIEW <name>`) before the next run, so this function
-    recreates it from the current code.
+    CREATE MATERIALIZED VIEW runs only if it doesn't exist, preserving incremental refresh state.
+    To apply definition changes, drop the existing MV before rerunning.
     """
     if spark.catalog.tableExists(full_view_name):
         spark.sql(f"REFRESH MATERIALIZED VIEW {full_view_name}")

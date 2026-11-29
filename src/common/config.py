@@ -6,6 +6,7 @@
 # MAGIC `01_bronze_ingestion.py`, `02_silver_transform.py`, and `03_gold_aggregations.py` —
 # MAGIC each gets its own copy of `catalog`/`volume_name`/`load_mode`/`volume_base`/etc. and
 # MAGIC the idempotent `CREATE ... IF NOT EXISTS` statements re-run harmlessly every time.
+
 # COMMAND ----------
 
 # DBTITLE 1,Widgets & configuration
@@ -41,16 +42,27 @@ print(f"catalog={catalog} | volume_name={volume_name} | load_mode={load_mode}")
 
 # COMMAND ----------
 
+# DBTITLE 1,Catalog / schemas / volume
 # MAGIC %md
-# MAGIC Catalog / schemas / volume Requires Unity Catalog creation privileges; Quarantine has a separate schema for rejected rows.
+# MAGIC Catalog / schemas / volume creation requires Unity Catalog privileges; Quarantine has a separate schema for rejected rows; control holds the silver file ledger (which bronze files silver has already processed).
 
 # COMMAND ----------
 
+# DBTITLE 1,Catalog / schemas / volume / ledger table
 spark.sql(f"CREATE CATALOG IF NOT EXISTS {catalog}")
-for layer_schema in (LANDING_SCHEMA, "bronze", "silver", "quarantine", "gold"):
+for layer_schema in (LANDING_SCHEMA, "bronze", "silver", "quarantine", "gold", "control"):
     spark.sql(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{layer_schema}")
 spark.sql(f"CREATE VOLUME IF NOT EXISTS {catalog}.{LANDING_SCHEMA}.{volume_name}")
 spark.sql(f"CREATE VOLUME IF NOT EXISTS {catalog}.{LANDING_SCHEMA}.{CHECKPOINT_VOLUME}")
+
+# Silver file ledger: one row per (entity, bronze file) once silver has processed
+# it. 02_silver_transform slices each bronze read to files NOT yet registered here
+# and appends them only after all silver writes succeed — the batch equivalent of
+# Auto Loader's checkpoint, but for the Silver-side read of Bronze.
+spark.sql(
+    f"CREATE TABLE IF NOT EXISTS {catalog}.control.silver_processed_files "
+    "(entity STRING, _source_file STRING, processed_at TIMESTAMP)"
+)
 
 # COMMAND ----------
 

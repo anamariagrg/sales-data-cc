@@ -1,7 +1,8 @@
 # Databricks notebook source
+# DBTITLE 1,Module doc
 # MAGIC %md
 # MAGIC ### common/quality_checks
-# MAGIC Quarantine rules, row splitting, and shared DQ counters.
+# MAGIC Quarantine rules, last-write-wins duplicate resolution, row splitting, and shared DQ counters.
 # MAGIC Loaded through `%run`; callers handle reporting and failure policy.
 
 # COMMAND ----------
@@ -14,12 +15,15 @@ from pyspark.sql.window import Window
 
 # COMMAND ----------
 
+# DBTITLE 1,Rules doc
 # MAGIC %md
-# MAGIC ## Quarantine rule builders
+# MAGIC ## Quarantine rule builders + last-write-wins
 # MAGIC Rules return null on pass or a rule name on failure; first failing rule wins.
+# MAGIC `apply_last_write_wins` resolves duplicate KEYS at split time (newest row wins)
 
 # COMMAND ----------
 
+# DBTITLE 1,Rule builders + splits + last-write-wins
 def null_key_rule(key_columns: Sequence[str], rule_name: str = "null_key") -> Column:
     """Fail when any of key_columns is null."""
     condition = F.lit(False)
@@ -45,14 +49,47 @@ def non_positive_rule(column: Column, rule_name: str) -> Column:
     return F.when(column.isNull() | (column <= F.lit(0)), F.lit(rule_name))
 
 
-def conflicting_duplicate_rule(
-    df: DataFrame, key_columns: Sequence[str], rule_name: str = "conflicting_duplicate_key"
-) -> Column:
-    """Flag keys with differing business values, ignoring metadata and exact copies."""
+def apply_last_write_wins(
+    df: DataFrame,
+    key_columns: Sequence[str],
+    rule_name: str = "conflicting_duplicate_key",
+) -> Tuple[DataFrame, int, int, DataFrame]:
+    """Resolve duplicate keys by newest wins: _ingested_at DESC, then _source_file DESC.
+
+    The one unorderable case quarantines: rows for one key inside the SAME file
+    (identical _ingested_at and _source_file) with differing business values —
+    bronze carries no row order, so no winner can be picked safely.
+
+    Returns (winners, superseded_key_count, exact_copy_count, tie_quarantine); the
+    caller unions tie_quarantine (labeled with rule_name in `_dq_rule`) into its
+    quarantine frame. exact_copy_count is the number of full-row duplicate copies
+    collapsed away — they are not supersessions, since the values never differed.
+    Exact copies collapse first. Must run before lineage is dropped, and only on
+    rows that already passed the other rules (rejected rows skip this entirely).
+    """
     value_columns = [c for c in df.columns if c not in key_columns and not c.startswith("_")]
-    window = Window.partitionBy(*key_columns)
-    distinct_value_combinations = F.size(F.collect_set(F.struct(*value_columns)).over(window))
-    return F.when(distinct_value_combinations > 1, F.lit(rule_name))
+    deduped = df.dropDuplicates()
+    exact_copy_count = df.count() - deduped.count()
+    ordering = Window.partitionBy(*key_columns).orderBy(
+        F.col("_ingested_at").desc(), F.col("_source_file").desc()
+    )
+    ranked = deduped.withColumn("_lww_rank", F.rank().over(ordering))
+    top = ranked.filter(F.col("_lww_rank") == 1)
+    superseded_keys = (
+        ranked.filter(F.col("_lww_rank") > 1).select(*key_columns).distinct().count()
+    )
+    top_value_sets = top.groupBy(*key_columns).agg(
+        F.count_distinct(F.struct(*value_columns)).alias("_distinct_values")
+    )
+    tied_keys = F.broadcast(
+        top_value_sets.filter(F.col("_distinct_values") > 1).select(*key_columns)
+    )
+    top = top.drop("_lww_rank").join(
+        tied_keys.withColumn("_tied", F.lit(True)), key_columns, "left"
+    )
+    ties = top.filter(F.col("_tied")).drop("_tied").withColumn("_dq_rule", F.lit(rule_name))
+    winners = top.filter(F.col("_tied").isNull()).drop("_tied")
+    return winners, superseded_keys, exact_copy_count, ties
 
 
 def split_valid_invalid(df: DataFrame, rule_columns: List[str]) -> Tuple[DataFrame, DataFrame]:
@@ -64,13 +101,6 @@ def split_valid_invalid(df: DataFrame, rule_columns: List[str]) -> Tuple[DataFra
         *[c for c in rule_columns if c != "_dq_rule"]
     )
     return valid, quarantine
-
-
-def dedupe_and_count(df: DataFrame) -> Tuple[DataFrame, int]:
-    """Return (distinct rows, removed-copy count) for reconciliation and reporting."""
-    before = df.count()
-    deduped = df.dropDuplicates()
-    return deduped, before - deduped.count()
 
 
 def split_missing_reference(

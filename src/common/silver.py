@@ -6,14 +6,15 @@
 # DBTITLE 1,Module doc
 # MAGIC %md
 # MAGIC ### common/silver
-# MAGIC Casting, quarantine splits, enrichment, and Delta writes, loaded through `%run`.
-# MAGIC Each cast function first runs a fail-fast schema check (`verify_columns`) against the full expected Bronze business schema, so passthrough columns Gold consumes are covered too.
-# MAGIC Valid rows drop Bronze lineage; rejected rows retain it. exact copies are removed during the split (same as discounts/sales) so they cannot cause a Delta MERGE "multiple source rows matched" error.
-# MAGIC Discounts and sales whose `product_id` has no match in this run's valid products are quarantined as `missing_product_reference` (orphan-key gate), keeping the Silver RELY foreign keys true.
+# MAGIC Casting, duplicate handling, quarantine splits, Delta writes, and the silver file ledger, loaded through `%run`.
+# MAGIC Each cast function first runs a fail-fast schema check (`verify_columns`) against the full expected Bronze business schema, so passthrough columns Gold consumes are covered too. Valid rows drop Bronze lineage; rejected rows retain it.
+# MAGIC All duplicate handling lives in `apply_last_write_wins` (`common/quality_checks`) — see its docstring.
+# MAGIC Discounts and sales whose `product_id` has no match in the merged `silver.products` state (not just this run's slice) are quarantined as `missing_product_reference` (orphan-key gate), keeping the Silver RELY foreign keys true.
 # MAGIC
 
 # COMMAND ----------
 
+# DBTITLE 1,Imports
 from typing import Iterable
 
 from pyspark.sql import DataFrame
@@ -22,8 +23,7 @@ from pyspark.sql.types import DecimalType, IntegerType, LongType
 
 try:
     from .quality_checks import (
-        conflicting_duplicate_rule,
-        dedupe_and_count,
+        apply_last_write_wins,
         non_positive_rule,
         null_key_rule,
         null_or_unparseable_rule,
@@ -91,15 +91,16 @@ def verify_columns(df: DataFrame, dataset: str) -> None:
 
 # COMMAND ----------
 
+# DBTITLE 1,products md
 # MAGIC %md
 # MAGIC ## silver.products
-# MAGIC Cast price and normalize section/season. Reject null keys, invalid prices, and conflicts.
-# MAGIC Product keys are assumed unique; exact copies are not deduplicated here.
+# MAGIC Cast price and normalize section/season. Reject null keys and invalid prices. Merge key: `product_id`.
 
 # COMMAND ----------
 
+# DBTITLE 1,products cast + split
 def cast_products(df: DataFrame) -> DataFrame:
-    """Cast price safely and normalize attributes before checking business-key conflicts."""
+    """Cast price safely and normalize attributes before the business-key split."""
     verify_columns(df, "products")
     price_cast = F.col("price").try_cast(DecimalType(10, 2))
     rule_price = null_or_unparseable_rule("price", price_cast, "price_null_or_unparseable")
@@ -109,29 +110,33 @@ def cast_products(df: DataFrame) -> DataFrame:
         .withColumn("season", F.upper(F.trim(F.col("season"))))
     )
     rule_key = null_key_rule(["product_id"])
-    rule_conflict = conflicting_duplicate_rule(df, ["product_id"])
-    return df.withColumn("_dq_rule_products", F.coalesce(rule_key, rule_price, rule_conflict))
+    return df.withColumn("_dq_rule_products", F.coalesce(rule_key, rule_price))
 
 
 def split_products(tagged: DataFrame):
-    """Return (deduplicated valid rows, quarantine, removed-copy count)."""
+    """Return (valid rows, quarantine, removed-copy count, superseded-key count);
+    merge key: product_id."""
     valid, quarantine = split_valid_invalid(tagged, ["_dq_rule_products"])
+    valid, superseded_count, exact_copy_count, tie_quarantine = apply_last_write_wins(
+        valid, ["product_id"]
+    )
+    quarantine = quarantine.unionByName(tie_quarantine, allowMissingColumns=True)
     valid = valid.drop(*LINEAGE_COLUMNS)
-    valid_deduped, deduped_count = dedupe_and_count(valid)
-    return valid_deduped, quarantine, deduped_count
+    return valid, quarantine, exact_copy_count, superseded_count
 
 # COMMAND ----------
 
+# DBTITLE 1,discounts md
 # MAGIC %md
 # MAGIC ## silver.discounts
-# MAGIC Discounts must be fractions in `[0, 1]`; no percentage rescaling.
-# MAGIC Normalize cities before conflict checks and remove exact copies during the split.
-# MAGIC Rows whose `product_id` has no valid product are quarantined as `missing_product_reference`.
+# MAGIC Discounts must be fractions in `[0, 1]`; no percentage rescaling. Normalize cities. Merge key: `(product_id, city)`.
+# MAGIC Rows whose `product_id` has no valid product — in the merged `silver.products` state, not just this run — are quarantined as `missing_product_reference`.
 
 # COMMAND ----------
 
+# DBTITLE 1,discounts cast + split
 def cast_discounts(df: DataFrame) -> DataFrame:
-    """Cast discount safely and normalize city before range/key/conflict checks."""
+    """Cast discount safely and normalize city before the range/key split."""
     verify_columns(df, "discounts")
     discount_cast = F.col("discount").try_cast(DecimalType(4, 3))
     df = df.withColumn("discount", discount_cast).withColumn(
@@ -139,35 +144,37 @@ def cast_discounts(df: DataFrame) -> DataFrame:
     )
     rule_key = null_key_rule(["product_id", "city"])
     rule_range = out_of_range_rule(F.col("discount"), 0.0, 1.0, "discount_out_of_range_or_null")
-    rule_conflict = conflicting_duplicate_rule(df, ["product_id", "city"])
-    return df.withColumn("_dq_rule_discounts", F.coalesce(rule_key, rule_range, rule_conflict))
+    return df.withColumn("_dq_rule_discounts", F.coalesce(rule_key, rule_range))
 
 
 def split_discounts(tagged: DataFrame, reference_product_ids: DataFrame = None):
-    """Return (deduplicated valid rows, quarantine, removed-copy count).
-
-    Rows whose product_id has no match in reference_product_ids (this run's valid
-    products) are quarantined as missing_product_reference, so silver.discounts
-    never violates the discounts_products_fk RELY constraint.
+    """Return (valid rows, quarantine, removed-copy count, superseded-key count);
+    merge key: (product_id, city). Rows whose product_id is absent from
+    reference_product_ids — the merged silver.products state, not just this run —
+    quarantine as missing_product_reference so the RELY foreign key stays true.
     """
     valid, quarantine = split_valid_invalid(tagged, ["_dq_rule_discounts"])
+    valid, superseded_count, exact_copy_count, tie_quarantine = apply_last_write_wins(
+        valid, ["product_id", "city"]
+    )
+    quarantine = quarantine.unionByName(tie_quarantine, allowMissingColumns=True)
     valid, quarantine = split_missing_reference(
         valid, quarantine, reference_product_ids, ["product_id"]
     )
     valid = valid.drop(*LINEAGE_COLUMNS)
-    valid_deduped, deduped_count = dedupe_and_count(valid)
-    return valid_deduped, quarantine, deduped_count
+    return valid, quarantine, exact_copy_count, superseded_count
 
 # COMMAND ----------
 
+# DBTITLE 1,sales md
 # MAGIC %md
 # MAGIC ## silver.sales
-# MAGIC Convert epoch seconds to `sale_ts`; derive dates/months in the session timezone (use UTC).
-# MAGIC Reject null keys, invalid time/quantity, and conflicts on `(product_id, city, sale_ts)`.
-# MAGIC Rows whose `product_id` has no valid product are quarantined as `missing_product_reference`.
+# MAGIC Convert epoch seconds to `sale_ts`; derive dates/months in the session timezone (use UTC). Event key: `(product_id, city, sale_ts)`.
+# MAGIC Rows whose `product_id` has no valid product — in the merged `silver.products` state — are quarantined as `missing_product_reference`.
 
 # COMMAND ----------
 
+# DBTITLE 1,sales split
 def cast_sales(df: DataFrame) -> DataFrame:
     """Safely cast quantity/time, normalize city, and derive sale date/month."""
     verify_columns(df, "sales")
@@ -191,48 +198,22 @@ def cast_sales(df: DataFrame) -> DataFrame:
 
 
 def split_sales(tagged: DataFrame, reference_product_ids: DataFrame = None):
-    """Reject merge-key conflicts; return (deduplicated valid rows, quarantine, copy count).
-
-    Rows whose product_id has no match in reference_product_ids (this run's valid
-    products) are quarantined as missing_product_reference, so silver.sales never
-    violates the sales_products_fk RELY constraint.
+    """Return (valid rows, quarantine, removed-copy count, superseded-key count);
+    merge key: (product_id, city, sale_ts). Rows whose product_id is absent from
+    reference_product_ids quarantine as missing_product_reference so the RELY
+    foreign key stays true.
     """
     sales_key = ["product_id", "city", "sale_ts"]
-    conflict = conflicting_duplicate_rule(tagged, sales_key)
-    tagged = tagged.withColumn(
-        "_dq_rule_sales", F.coalesce(F.col("_dq_rule_sales"), conflict)
-    )
     valid, quarantine = split_valid_invalid(tagged, ["_dq_rule_sales"])
+    valid, superseded_count, exact_copy_count, tie_quarantine = apply_last_write_wins(
+        valid, sales_key
+    )
+    quarantine = quarantine.unionByName(tie_quarantine, allowMissingColumns=True)
     valid, quarantine = split_missing_reference(
         valid, quarantine, reference_product_ids, ["product_id"]
     )
     valid = valid.drop(*LINEAGE_COLUMNS)
-    valid_deduped, deduped_count = dedupe_and_count(valid)
-    return valid_deduped, quarantine, deduped_count
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## silver.sales_enriched
-# MAGIC Left-join valid sales to products and discounts, then derive gross/net amounts.
-# MAGIC This remains row-level Silver data; DQ checks that enrichment preserves the sales count.
-
-# COMMAND ----------
-
-def build_sales_enriched(sales: DataFrame, products: DataFrame, discounts: DataFrame) -> DataFrame:
-    """Join valid sales to valid product + discount reference data; compute amount columns."""
-    product_columns = [c for c in products.columns if not c.startswith("_")]
-    # Unique reference keys prevent multiplication; left joins retain unmatched sales.
-    enriched = sales.join(
-        products.select(*product_columns), "product_id", "left"
-    ).join(
-        discounts.select("product_id", "city", "discount"), ["product_id", "city"], "left"
-    )
-    return (
-        enriched.withColumn("discount_pct", F.coalesce(F.col("discount"), F.lit(0.0)))
-        .withColumn("gross_amount", F.col("pieces_sold") * F.col("price"))
-        .withColumn("net_amount", F.col("gross_amount") * (F.lit(1.0) - F.col("discount_pct")))
-    )
+    return valid, quarantine, exact_copy_count, superseded_count
 
 # COMMAND ----------
 
@@ -279,6 +260,50 @@ def write_quarantine_table(df: DataFrame, full_table_name: str, load_mode: str) 
         .option("mergeSchema", "true")
         .saveAsTable(full_table_name)
     )
+
+# COMMAND ----------
+
+# DBTITLE 1,Silver file ledger (control.silver_processed_files)
+def unprocessed_bronze(bronze_df: DataFrame, entity: str) -> DataFrame:
+    """Slice to rows from bronze files silver has not processed yet (file ledger).
+
+    Delta runs must not reprocess files already in control.silver_processed_files —
+    that is what keeps quarantine append-once and makes silver's cost proportional
+    to NEW data instead of total history. The anti-join on _source_file needs the
+    lineage that Auto Loader attaches in bronze, so run this before any cast.
+    """
+    ledger = bronze_df.sparkSession.table(
+        table_name("control", "silver_processed_files")
+    ).filter(F.col("entity") == entity)
+    return bronze_df.join(ledger.select("_source_file"), "_source_file", "left_anti")
+
+
+def register_processed_files(entity: str, source_files: DataFrame) -> int:
+    """Append the run's bronze files to the ledger and return how many.
+
+    Call ONLY after every silver write (including constraints) succeeded: a failed
+    run leaves its files unprocessed, so the next run safely retries the same slice
+    — silver's MERGE is idempotent, so a retry is harmless.
+    """
+    files = (
+        source_files.select(F.lit(entity).alias("entity"), "_source_file")
+        .distinct()
+        .withColumn("processed_at", F.current_timestamp())
+    )
+    # Materialize BEFORE the append: the slice's anti-join against the ledger is
+    # lazy, so a count() after the write re-reads the ledger WITH the rows just
+    # registered and would report 0 files.
+    files.cache()
+    registered = files.count()
+    files.write.format("delta").mode("append").saveAsTable(
+        table_name("control", "silver_processed_files")
+    )
+    return registered
+
+
+def reset_silver_ledger() -> None:
+    """initial mode: empty the ledger so the run reprocesses every bronze file."""
+    spark.sql(f"TRUNCATE TABLE {table_name('control', 'silver_processed_files')}")
 
 # COMMAND ----------
 

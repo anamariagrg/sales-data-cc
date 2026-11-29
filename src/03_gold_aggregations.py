@@ -258,8 +258,8 @@ ensure_materialized_view(
 # MAGIC **What to observe (rows are ordered by the magnitude of `share_delta_percentage_points`):**
 # MAGIC - The largest absolute deltas are the attribute values that separate the deciles;
 # MAGIC   values near zero (e.g. promotion) do not separate them.
-# MAGIC - Constant attributes (brand, product category, currency) are excluded from this
-# MAGIC   MV: they cannot discriminate, so every group would show ~100% for them.
+# MAGIC - Near-constant attributes (brand, product category, currency) are excluded from
+# MAGIC   this MV: they cannot discriminate, so every group would show ~100% for them.
 # MAGIC - A value that never appears in one group is stored with a genuine 0% share of that
 # MAGIC   group (`top_10_percent_product_count` / `bottom_10_percent_product_count` = 0).
 
@@ -292,8 +292,7 @@ ensure_materialized_view(
 # MAGIC - Read `sale_month` (calendar month of the sale) and `season` (the product's catalog
 # MAGIC   season) separately — Winter-catalog products also sell in summer months.
 # MAGIC - Both deciles carry full-year volume, so top-vs-bottom timing patterns are directly
-# MAGIC   comparable (unlike the old 201-product worst-tie group, which was too small for a
-# MAGIC   meaningful monthly pattern).
+# MAGIC   comparable.
 # MAGIC - Compare `group_season_pieces_pct` across months within a season×group to see whether
 # MAGIC   sales are spread evenly over the data window or spike in specific months.
 # MAGIC - Data caveat: sales span 2025-01-01 through 2025-11-29, so December is absent from
