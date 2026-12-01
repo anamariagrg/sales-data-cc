@@ -6,8 +6,11 @@
 # DBTITLE 1,Title
 # MAGIC %md
 # MAGIC # 02 — Silver Transform
-# MAGIC Process each bronze file exactly once (file ledger), apply last-write-wins by
-# MAGIC natural key, quarantine rejected rows, and re-declare Silver's Delta constraints.
+# MAGIC Select unprocessed Bronze files using the Silver ledger, then validate, cast, and
+# MAGIC normalize rows. Quarantine invalid rows, resolve duplicate keys, and check product
+# MAGIC references for sales and discounts before writing the Silver Delta tables.
+# MAGIC Report quality warnings, declare constraints, and register files after successful writes.
+# MAGIC Initial mode resets the ledger and rebuilds Silver from the full Bronze history.
 
 # COMMAND ----------
 
