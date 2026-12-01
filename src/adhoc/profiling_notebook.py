@@ -29,7 +29,7 @@
 # MAGIC - `time` is Unix epoch seconds: 2025-01-01 → 2025-11-29 — **no December data**; any "yearly" analysis is really Jan–Nov.
 # MAGIC - Every product sold at least once; best/worst are **exact ties** (202 products @ 9,801 pieces; 201 @ 1 piece) — compare best/worst as groups, not single products.
 # MAGIC - The quantile bucketing of products sold provides roughly equal-sized best/worst cohorts suitable for attribute-level comparison.
-# MAGIC - Quantities skew high (median 70 of a 1–99 range) — a synthetic-data signature to remember when interpreting volume metrics.
+# MAGIC - Row-level quantities skew high (median 70 of a 1–99 range) because `pieces_sold` is a per-product constant equal to that product's transaction count — a product with n sales appears n times with quantity n, so busier products repeat more. Per product, values are uniform 1–99 (median 50), so volume rankings are transaction-count rankings, not purchase-size behavior.
 # MAGIC
 # MAGIC Details: each check below is followed by its **Observations / Conclusion** cell.
 
@@ -299,9 +299,9 @@ print(f"  max:    {int(stats['max']):,}")
 # DBTITLE 1,Observations — pieces_sold
 # MAGIC
 # MAGIC %md
-# MAGIC **Observations:** `pieces_sold` has 0 nulls, 0 negatives, 0 zeros. Range 1–99, mean 66.2, median 70 — quantities skew high (median 70 out of a 1–99 range), unlike typical real retail where low quantities dominate.
+# MAGIC **Observations:** `pieces_sold` has 0 nulls, 0 negatives, 0 zeros. Range 1–99, mean 66.2, row-level median 70. As the next check shows, `pieces_sold` is a per-product constant equal to that product's transaction count, so this row-level median comes from frequency weighting: a product with n sales appears n times with quantity n, and busier products repeat more. Per product, quantities are uniform 1–99 (per-product median 50).
 # MAGIC
-# MAGIC **Conclusion:** no cleaning needed. The high-quantity skew is worth remembering when interpreting volume metrics (likely a synthetic-data signature).
+# MAGIC **Conclusion:** no cleaning needed. High quantities dominate at row level because busier products repeat more — not because customers buy a lot; the value itself carries no per-sale information.
 
 # COMMAND ----------
 

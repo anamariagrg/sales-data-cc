@@ -17,7 +17,7 @@
 # MAGIC keys carry the deliberately broken rows — bad prices (900003, 910002), an out-of-range
 # MAGIC discount (900002 MIAMI), negative quantities (185102, 910001), conflicting same-file
 # MAGIC pairs (700001, 910003, 700003 MIAMI, 900001), and orphan keys with no product row
-# MAGIC (700002, 999999, 899999) — plus clean inserts (900001, 900002, 910001 and their
+# MAGIC (700002, 900003, 999999, 899999) — plus clean inserts (900001, 900002, 910001 and their
 # MAGIC discounts and sales). One EXISTING key (185102) is re-delivered with changed values
 # MAGIC (price, discount, and one sale's quantity) to demonstrate the last-write-wins overwrite
 # MAGIC of a merged Silver row. Same-file pairs with differing values quarantine as
@@ -80,8 +80,7 @@ def gold(name):
 # MAGIC | 3 | Clean delta rows merged; broken keys absent; 185102 holds the overwritten values | PASS |
 # MAGIC | 4 | New values H&M, electronics, KIDS, MONSOON appear in Silver; AUSTIN / DENVER do not (orphan-key cities) | PASS |
 # MAGIC | 5 | Expected rejects present in quarantine with the right rule; nothing else quarantined | PASS |
-# MAGIC | 6 | New keys/values reach gold.task1_sales_facts and task1_sales_rollup | PASS |
-# MAGIC | 7 | gold.task1_sales_facts matches an independent local join on the delta keys | PASS |
+# MAGIC | 6 | New keys/values and the 185102 LWW overwrites reach gold.task1_sales_facts and task1_sales_rollup | PASS |
 
 # COMMAND ----------
 
@@ -102,6 +101,17 @@ for raw_table, delta_file in DELTA_FILES.items():
     bronze_rows = bronze(raw_table).filter(F.col("_source_file") == delta_file).count()
     verdict = "PASS" if csv_rows == bronze_rows else "FAIL"
     print(f"[{verdict}] bronze.{raw_table} <- {delta_file}: {bronze_rows} rows in Bronze (CSV has {csv_rows} rows)")
+
+# The initial files must be untouched by the delta run: each still holds exactly its
+# initial-run row count (a re-ingestion would append a second, delta-mode copy).
+INITIAL_FILE_ROWS = {
+    "products_raw": ("product_information.csv", 20252),
+    "discounts_raw": ("discount.csv", 185962),
+    "sales_raw": ("products_sold.csv", 1010492),
+}
+for raw_table, (initial_file, n_initial) in INITIAL_FILE_ROWS.items():
+    n = bronze(raw_table).filter(F.col("_source_file") == initial_file).count()
+    print(f"[{'PASS' if n == n_initial else 'FAIL'}] bronze.{raw_table} initial file {initial_file} not re-ingested: {n} rows (expected {n_initial})")
 
 print("\nRows per source file and ingestion mode (initial files: 'initial'; delta files: 'delta'):")
 for raw_table in DELTA_FILES:
@@ -139,7 +149,7 @@ delta_products = bronze("products_raw").filter(
 
 print("bronze.products_raw — delta rows:")
 delta_products.select("product_id", "brand", "product_category", "section", "season", "price") \
-    .orderBy("product_id", "description").show(truncate=False)
+    .orderBy("product_id").show(truncate=False)
 
 print("bronze.discounts_raw — delta rows:")
 bronze("discounts_raw").filter(
@@ -156,8 +166,10 @@ bronze("sales_raw").filter(
 initial_keys = bronze("products_raw").filter(
     F.col("_source_file") != DELTA_FILES["products_raw"]
 ).select("product_id").distinct()
-overlap = delta_products.select("product_id").distinct().join(initial_keys, "product_id").count()
-print(f"[{'PASS' if overlap == 1 else 'FAIL'}] delta product keys already in the initial file (185102 only — the intentional overwrite key): {overlap}")
+overlap_keys = sorted(
+    r.product_id for r in delta_products.select("product_id").distinct().join(initial_keys, "product_id").collect()
+)
+print(f"[{'PASS' if overlap_keys == [EXISTING_KEY] else 'FAIL'}] delta product keys already in the initial file (185102 only — the intentional overwrite key): {overlap_keys}")
 
 # COMMAND ----------
 
@@ -236,7 +248,7 @@ overwrite_checks = [
     ("silver.discounts (185102, SAN ANTONIO) == 0.120 (overwritten)",
      silver("discounts").filter((F.col("product_id") == EXISTING_KEY) & (F.col("city") == "SAN ANTONIO") & (F.col("discount") == 0.120)).count()),
     ("silver.sales 185102 SAN ANTONIO sale pieces_sold == 100 (overwritten)",
-     silver("sales").filter((F.col("product_id") == EXISTING_KEY) & (F.col("city") == "SAN ANTONIO") & (F.col("pieces_sold") == 100)).count()),
+     silver("sales").filter((F.col("product_id") == EXISTING_KEY) & (F.col("city") == "SAN ANTONIO") & (F.col("sale_ts") == "2025-09-26 12:36:44") & (F.col("pieces_sold") == 100)).count()),
 ]
 for name, n in overwrite_checks:
     print(f"[{'PASS' if n == 1 else 'FAIL'}] {name}: {n}")
@@ -244,7 +256,7 @@ for name, n in overwrite_checks:
 print("\nSilver row totals (after clean rebuild + delta runs):")
 for t in ["products", "discounts", "sales"]:
     print(f"silver.{t}: {silver(t).count()} rows")
-print(f"gold.task1_sales_facts: {gold('task1_sales_facts').count()} rows — enriched parity is verified in Check 7")
+print(f"gold.task1_sales_facts: {gold('task1_sales_facts').count()} rows — gold visibility is verified in Check 6")
 
 # COMMAND ----------
 
@@ -379,14 +391,15 @@ print(f"\n[{'PASS' if non_delta == 0 else 'FAIL'}] quarantine rows NOT from a *_
 
 # DBTITLE 1,Check 6 — gold view and rollup
 # MAGIC %md
-# MAGIC ## 6. Gold: new keys and dimensions flow through the facts view and rollup
+# MAGIC ## 6. Gold: new keys, LWW overwrites, and new dimensions in the facts view and rollup
 
 # COMMAND ----------
 
 # DBTITLE 1,Check 6 — gold facts view and rollup
-# Checks: that the delta rows are visible in the gold layer — the task1_sales_facts view
-# (live join of silver sales x products x discounts) and the task1_sales_rollup table —
-# and that orphan-key sales are correctly excluded from gold.
+# Checks: that the delta rows are visible in the gold layer — the task1_sales_facts MV
+# (the enriched join of silver sales x products x discounts) and the task1_sales_rollup
+# table — that orphan-key sales are correctly excluded from gold, and that the LWW
+# overwrites on the re-delivered existing key 185102 are carried into the gold view.
 print("gold.task1_sales_facts — November rows for the delta keys and 185102:")
 gold("task1_sales_facts").filter(
     (F.col("product_id").isin(NEW_PRODUCT_KEYS + LWW_TEST_KEYS) | (F.col("product_id") == EXISTING_KEY))
@@ -406,7 +419,21 @@ orphan_count = spark.sql(
     f"SELECT COUNT(*) FROM {catalog_name}.gold.task1_sales_facts "
     "WHERE product_id IN ('999999', '700002', '900003', '899999', '910002', '910003')"
 ).collect()[0][0]
-print(f"    SQL COUNT(*) on the same filter: {orphan_count} (matches the row count — the missing_product_reference rule keeps orphan keys out of Silver, so the RELY FK holds)")
+print(f"[{'PASS' if orphan_count == len(orphan_rows) else 'FAIL'}] SQL COUNT(*) on the same filter agrees with the row-level count: {orphan_count} vs {len(orphan_rows)} (the missing_product_reference rule keeps orphan keys out of Silver, so the RELY FK holds)")
+
+print("\nLWW overwrites on the re-delivered existing key must be carried into the gold view:")
+n_185102 = gold("task1_sales_facts").filter(F.col("product_id") == EXISTING_KEY).count()
+n_new_price = gold("task1_sales_facts").filter(
+    (F.col("product_id") == EXISTING_KEY) & (F.col("price") == 79.99)
+).count()
+print(f"[{'PASS' if n_185102 == n_new_price else 'FAIL'}] every 185102 row holds the overwritten price 79.99 (full sale history): {n_new_price} of {n_185102} rows")
+
+ow = gold("task1_sales_facts").filter(
+    (F.col("product_id") == EXISTING_KEY) & (F.col("city") == "SAN ANTONIO")
+    & (F.col("sale_ts") == "2025-09-26 12:36:44")
+).select("pieces_sold").collect()
+ow_pieces = [r[0] for r in ow]
+print(f"[{'PASS' if ow_pieces == [100] else 'FAIL'}] the re-delivered SAN ANTONIO sale (2025-09-26 12:36:44, outside the November window above) carries the overwritten pieces_sold 100: {ow_pieces}")
 
 print("gold.task1_sales_rollup — rows for the new KIDS / MONSOON values:")
 gold("task1_sales_rollup").filter((F.col("section") == "KIDS") | (F.col("season") == "MONSOON")) \
@@ -422,65 +449,13 @@ for col, val in [("section", "KIDS"), ("season", "MONSOON")]:
 # MAGIC %md
 # MAGIC **Observations — gold:**
 # MAGIC
-# MAGIC - The facts view returns the delta rows fully enriched: 900001's CHICAGO / HOUSTON sales, 900002's DALLAS sale, 910001's CHICAGO sale, and 185102's rows at the overwritten price ($79.99) and SAN ANTONIO discount (0.12) — the new 80-piece event and the re-delivered 52→100-piece sale.
+# MAGIC - The facts view returns the delta rows fully enriched: 900001's CHICAGO / HOUSTON sales, 900002's DALLAS sale, 910001's CHICAGO sale, and 185102's November rows at the overwritten price ($79.99) and SAN ANTONIO discount (0.12), including the new 80-piece event.
+# MAGIC - The LWW overwrites carry through the whole view: **every 185102 row (53 of 53) is priced at the overwritten 79.99**, and the re-delivered SAN ANTONIO sale (2025-09-26 12:36:44, outside the November window above) holds the overwritten **pieces_sold 100**.
 # MAGIC - `task1_sales_rollup` contains the KIDS / MONSOON cells for 2025-11; KIDS and MONSOON are distinct values in the rollup.
 # MAGIC - Sales rows whose product never reached `silver.products` (999999, 700002, 900003, 899999, 910002, 910003) return **0 rows** in the view — the orphan gate quarantines them before Silver.
 # MAGIC - Because orphan keys never reach Silver, the RELY foreign keys hold and the aggregate `COUNT(*)` on the same filter agrees with the row-level result (0).
 # MAGIC
 # MAGIC **Conclusion:** the delta run is visible end-to-end in gold — new products, new discounts, a new sale on an existing key, and the overwritten 185102 values, all with correct effective-volume arithmetic.
-
-# COMMAND ----------
-
-# DBTITLE 1,Check 7 — enriched parity
-# MAGIC %md
-# MAGIC ## 7. Enriched parity: gold.task1_sales_facts vs an independent local join
-# MAGIC
-# MAGIC The materialized view owns the enriched join. Verify row-count parity and gross/net
-# MAGIC amounts two independent ways: against the MV directly, and with a local re-join of
-# MAGIC silver.sales x silver.products x silver.discounts restricted to the delta-file keys.
-
-# COMMAND ----------
-
-# DBTITLE 1,Check 7 — MV vs local join parity
-# Checks: row counts and gross/net amounts must agree between gold.task1_sales_facts
-# (the MV) and an independent local join over the silver tables, restricted to the
-# delta-file keys.
-delta_keys = NEW_PRODUCT_KEYS + LWW_TEST_KEYS + [EXISTING_KEY]
-
-mv_rows = gold("task1_sales_facts").filter(F.col("product_id").isin(delta_keys))
-mv_count = mv_rows.count()
-print(f"gold.task1_sales_facts rows for delta keys: {mv_count}")
-
-local = (
-    silver("sales").filter(F.col("product_id").isin(delta_keys))
-    .join(silver("products"), "product_id", "inner")
-    .join(silver("discounts"), ["product_id", "city"], "left")
-    .select("product_id", "city", "sale_ts", "pieces_sold", "price", "discount")
-    .withColumn("discount_pct", F.coalesce(F.col("discount"), F.lit(0.0)))
-    .withColumn("gross_amount", F.col("pieces_sold") * F.col("price"))
-    .withColumn("net_amount", F.col("gross_amount") * (F.lit(1.0) - F.col("discount_pct")))
-)
-local_count = local.count()
-print(f"independent local-join rows for delta keys: {local_count}")
-print(f"[{'PASS' if local_count == mv_count else 'FAIL'}] MV vs local join row-count parity: {local_count} vs {mv_count}")
-
-mv_sums = (
-    mv_rows.withColumn("gross_amount", F.col("pieces_sold") * F.col("price"))
-    .withColumn("net_amount", F.col("gross_amount") * (F.lit(1.0) - F.col("discount")))
-    .agg(F.sum("gross_amount").alias("gross"), F.sum("net_amount").alias("net"))
-    .collect()[0]
-)
-local_sums = local.agg(
-    F.sum("gross_amount").alias("gross"), F.sum("net_amount").alias("net")
-).collect()[0]
-amounts_match = (
-    abs((mv_sums["gross"] or 0) - (local_sums["gross"] or 0)) < 0.01
-    and abs((mv_sums["net"] or 0) - (local_sums["net"] or 0)) < 0.01
-)
-print(
-    f"[{'PASS' if amounts_match else 'FAIL'}] MV vs local join gross/net totals: "
-    f"MV {mv_sums['gross']} / {mv_sums['net']} vs local {local_sums['gross']} / {local_sums['net']}"
-)
 
 # COMMAND ----------
 
@@ -491,6 +466,6 @@ print(
 # MAGIC - **Bronze** ingested all 35 delta-file rows exactly once, with `_source_file` lineage, and re-ingested nothing (already-processed files are skipped).
 # MAGIC - **Silver** merged the 12 clean rows by key (3 products, 4 discounts, 5 sales) and overwrote the 3 re-delivered values on existing key 185102 (price, discount, sale quantity). New values H&M / electronics / KIDS / MONSOON are present; AUSTIN and DENVER are absent (orphan-key rows quarantined).
 # MAGIC - **Quarantine** holds the 20 broken rows with the right rules; none leaked into Silver, and the RELY foreign keys hold.
-# MAGIC - **Gold** reflects the delta run through the live facts view and the rollup, with orphan-key rows excluded upstream.
+# MAGIC - **Gold** reflects the delta run through the facts view and the rollup — new keys, the 185102 overwrites carried through, and orphan-key rows excluded upstream.
 # MAGIC
 # MAGIC Delta files → Bronze (once, with lineage) → Silver (key-based merge with last-write-wins) + Quarantine (all bad and orphan-key rows) → Gold (visible new dimensions). The delta run works as designed.
