@@ -184,14 +184,18 @@ for entity, superseded_count in (
             "superseded by newer values (last-write-wins)"
         )
 
-sales_without_discount = anti_join_count(valid_sales, valid_discounts, ["product_id", "city"])
+silver_sales = spark.table(table_name("silver", "sales"))
+silver_discounts = spark.table(table_name("silver", "discounts"))
+silver_products = spark.table(table_name("silver", "products"))
+
+sales_without_discount = anti_join_count(silver_sales, silver_discounts, ["product_id", "city"])
 if sales_without_discount:
     print(
         f"[WARN] {sales_without_discount} distinct (product_id, city) pair(s) in sales "
         "have no discount row"
     )
 
-zero_sales_products = anti_join_count(valid_products, valid_sales, ["product_id"])
+zero_sales_products = anti_join_count(silver_products, silver_sales, ["product_id"])
 if zero_sales_products:
     print(f"[WARN] {zero_sales_products} product_id(s) never sold")
 
