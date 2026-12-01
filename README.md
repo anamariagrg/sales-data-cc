@@ -70,8 +70,10 @@ Medallion lakehouse: `<catalog>.<layer>.<entity>` (default catalog `sales_data_c
   processes unseen files.
 - **Fail-soft casting, fail-fast schema:** every Silver cast uses `try_cast` (bad values
   quarantine the row, not the batch); a missing expected Bronze column raises immediately.
-- **Quarantine rules:** null keys, unparseable/out-of-range values, conflicting duplicates
-  under the same key, and orphan `product_id` references (`missing_product_reference`).
+- **Quarantine rules:** null keys, unparseable/out-of-range values, orphan `product_id`
+  references (`missing_product_reference`), and duplicate keys that can't be resolved —
+  duplicates are otherwise settled last-write-wins (newest row wins); only same-file ties
+  with differing values quarantine as `conflicting_duplicate_key`.
 - **Delta constraints re-declared every run:** RELY PK/FK for documentation/optimizer
   hints, plus real engine-enforced `NOT NULL`/`CHECK` constraints.
 - **Task 1** is a chain of materialized views: `task1_sales_facts` holds row-level truth,
@@ -122,9 +124,11 @@ re-declared after.
   bottom 10% mostly don't.
 - No calendar month separates the top/bottom mix once each group is compared as a share of
   its own total.
-- `pieces_sold` is skewed high (range 1–99, median 70) — unlike typical real retail where
-  low quantities dominate, a likely synthetic-data signature worth remembering when
-  interpreting volume metrics.
+- `pieces_sold` is a per-product constant equal to that product's number of sales: one
+  value per product, uniform over 1–99, so lifetime totals are n². At row level, high
+  quantities dominate only because busier products repeat more (row-level median 70 vs
+  per-product 50) — volume rankings are transaction-count rankings, not purchase-size
+  behavior.
 
 ## Synthetic-data signatures
 
@@ -133,11 +137,11 @@ retail behavior. Both are now surfaced as dedicated dashboard charts, not just t
 
 - **Discount cap dip at exactly 20%** (Task 1 dashboard, *"Discount values"* chart) 
 - shows a visible dip right at 20%, the deepest allowed discount.
-- **Lifetime-pieces-sold mass points at perfect squares** — product counts spike at
-  perfect-square piece totals (201 products tie at 1 piece sold, 201 at 4, 217 at 9, …,
-  202 tie at 9,801). Charted for the 1–100 range in the Task 2 dashboard (*"Lifetime pieces
-  sold (1-100 range)"* chart on the Attribute Patterns page); the top-end tie (9,801 = 99²)
-  is the same phenomenon at larger scale.
+- **Lifetime-pieces-sold mass points at perfect squares** — each product's single
+  `pieces_sold` value equals its number of sales, so its lifetime total is n² by
+  construction: product counts spike at 1, 4, 9, …, 9,801 (201 tie at 1, 201 at 4, 217 at
+  9, 202 at 9,801). Charted in the Task 2 dashboard (*"Lifetime pieces sold"* chart on the
+  Attribute Patterns page).
 
 ## Delta-load verification
 
@@ -164,9 +168,6 @@ three flat CSVs; a larger real project would weigh them differently:
 - No alerting/notifications wired to the Job (failures visible in Workflows UI only).
 - No automated test coverage for `common/*.py`.
 - Auto-broadcast join sizing is a documented assumption, not load-tested at larger scale.
-- Gold's create-once/refresh-only MV pattern hasn't been exercised against a live
-  workspace in this exercise — see `MV-VERIFICATION-CHECKLIST.md`.
-- Silver reprocesses the full upstream bronze table on every run (its `MERGE` write is
-  incremental, but the read before it is not); bronze ingestion and gold's MV refreshes are
-  both properly incremental. Accepted as a trade-off at this project's data scale — see
-  `DESIGN-NOTES.md` §9.
+- A gold MV whose SQL definition changes doesn't pick up the new definition automatically
+  (`ensure_materialized_view` refreshes an existing MV but never re-creates it) — drop the
+  MV and the next run re-creates it from the current SQL.

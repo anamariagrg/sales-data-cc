@@ -305,6 +305,51 @@ print(f"  max:    {int(stats['max']):,}")
 
 # COMMAND ----------
 
+# Per-product view of `pieces_sold`: each product's value(s) next to its transaction
+# count, so any relationship between them is visible row by row. Cited example: 185102.
+per_product = (
+    products_sold.groupby(PID_SOLD)["pieces_sold"]
+    .agg(transactions="size", distinct_values="nunique", min_value="min", max_value="max")
+    .reset_index()
+)
+
+# Every product: its pieces_sold value(s) next to its transaction count.
+displayHTML("<h4>Per product — pieces_sold value vs transaction count (all 20,252 products)</h4>")
+display(per_product)
+
+# The cited example in full: every row of product 185102.
+displayHTML("<h4>Example — product 185102: every row (52)</h4>")
+display(products_sold[products_sold[PID_SOLD] == 185102].sort_values(["city", "time"]))
+
+# Each pieces value vs the transaction counts of the products carrying it.
+value_vs_count = (
+    per_product.groupby("max_value")["transactions"]
+    .agg(products="size", min_transactions="min", median_transactions="median", max_transactions="max")
+    .reset_index()
+    .rename(columns={"max_value": "pieces_sold"})
+)
+displayHTML("<h4>Pieces value vs the transaction counts of the products carrying it (values 1–99)</h4>")
+display(value_vs_count)
+
+# COMMAND ----------
+
+# DBTITLE 1,Observations — pieces_sold generation pattern
+# MAGIC %md
+# MAGIC **Observations — `pieces_sold` generation pattern** (from the three tables in the check cell above):
+# MAGIC
+# MAGIC - **Per product — value vs transaction count:** every one of the 20,252 products carries a single `pieces_sold` value (`distinct_values` = 1), and that value equals its transaction count — a product with n transactions holds value n in every row, so its lifetime total is n².
+# MAGIC - **Example — product 185102:** all 52 rows carry `pieces_sold` = 52 across all 10 cities — lifetime total 52 × 52 = 2,704.
+# MAGIC - **Pieces value vs the transaction counts carrying it:** for each of the 99 values (1–99), min = median = max transactions all equal the value itself (e.g. value 52 is carried by 216 products, all with exactly 52 transactions) — the identity holds across the whole range with zero spread, and with 164–247 products per value the per-product values are uniform over 1–99.
+# MAGIC
+# MAGIC Two consequences follow from this pattern, not from product behavior:
+# MAGIC
+# MAGIC - **Lifetime totals are perfect squares:** every product's total is n × n = n², so per-product totals take only the values 1, 4, 9, …, 9,801 — any distribution of lifetime pieces sold is just a display of transaction counts.
+# MAGIC - **Quantity carries no per-transaction information:** ranking products by lifetime pieces sold is exactly ranking them by transaction count, so top/bottom sellers by volume and any row-level quantity statistic measure product frequency, not per-sale buying behavior.
+# MAGIC
+# MAGIC **Conclusion:** `pieces_sold` is a product-level constant, not a per-sale quantity — the quantity column's distribution and volume rankings are set by the data generator and should not be read as retail behavior.
+
+# COMMAND ----------
+
 # Checks: `time` parses as a Unix epoch (seconds) and reports the resulting date range.
 # `time` appears to be a Unix epoch (seconds) integer; confirm format and range.
 time_col = products_sold["time"]

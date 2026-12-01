@@ -18,8 +18,9 @@ This creates/updates both Jobs, both dashboards, and uploads `data/` (the source
    `data/initial/*.csv` into the landing Volume.
 2. **Workflows → `sales_data_cc_pipeline` → Run now.** It also has a file-arrival trigger
    on that Volume, but the Volume doesn't exist until step 1 creates it, so don't rely on
-   the trigger for this first run — run it manually (always safe, every stage rebuilds in
-   full).
+   the trigger for this first run — run it manually (always safe; with the default
+   `load_mode=delta` it just processes whatever files haven't been processed yet, so a
+   manual run with nothing new is a no-op — a full rebuild needs `load_mode=initial`).
 3. Open either dashboard under **Dashboards**.
 
 ## 3. Run — delta load (optional, tests incremental processing)
@@ -30,13 +31,16 @@ This creates/updates both Jobs, both dashboards, and uploads `data/` (the source
    the trigger should fire on its own. If not press Run now** again
 3. Open `src/adhoc/delta_processing_check.py` in the workspace and run it manually — it
    confirms the new rows merged into Silver and the bad rows landed in `quarantine.*`
-   (expected quarantine reasons: `price_null_or_unparseable`, `conflicting_duplicate_key` ×3,
-   `discount_out_of_range_or_null`, `pieces_sold_null_or_non_positive`,
-   `missing_product_reference` ×2 — see `README.md` §7 for details).
-4. You can also eyeball it in the **"Gold Task 1 — Sales by City"** dashboard: its
+   (per `EXPECTED_QUARANTINE` in that notebook: `price_null_or_unparseable` ×2 — 900003,
+   910002; `conflicting_duplicate_key` ×4 — 700001, 910003, 700003, and the
+   same-timestamp 900001 pair; `discount_out_of_range_or_null` — 900002 MIAMI 1.50;
+   `pieces_sold_null_or_non_positive` ×2 — 185102 and 910001; and
+   `missing_product_reference` — orphan keys 700002, 900003, 899999, 999999).
+4. You can also eyeball it in the **“Gold Task 1 — Sales by City”** dashboard: its
    **Product section** / **Product season** filter widgets now offer `KIDS` / `Monsoon` as
-   selectable values — new dimensions introduced only by the delta batch's product
-   `900001`, which isn't one of the quarantined rows.
+   selectable values — new dimensions introduced only by the delta batch's valid new
+   products (`KIDS` by `900001` and `910001`, `Monsoon` by `900001`), none of which are
+   quarantined rows.
 
 `src/adhoc/profiling_notebook.py` is another standalone notebook (not part of either Job) —
 run it manually for raw-CSV profiling at any point. It always profiles only the original

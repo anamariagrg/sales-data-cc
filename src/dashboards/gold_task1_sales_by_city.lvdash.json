@@ -1538,7 +1538,7 @@
                 "showTitle": true,
                 "title": {
                   "fields": [],
-                  "value": "Quantity per sale — larger purchases are more common"
+                  "value": "Quantity per sale — high quantities dominate because busier products repeat more"
                 }
               },
               "version": 3,
@@ -1625,7 +1625,7 @@
                   "lines": [
                     "## How strong is the real signal?\n",
                     "\n",
-                    "* **Quantity per sale is skewed high** (larger purchases are more common) — unlike typical real retail where low quantities dominate, a likely synthetic-data signature.\n",
+                    "* **Quantity per sale:** `pieces_sold` is a per-product constant equal to that product's transaction count. A product with n sales appears n times with quantity n, so high quantities dominate the chart simply because busier products repeat more — not because customers buy a lot. Per product, quantities are uniform 1–99 (row-level median 70, per-product median 50).\n",
                     "* **Discounts cap out at exactly 20%**, and the discount-values chart to the left shows a visible dip right at that 20% mark — another synthetic-data signature.\n",
                     "* **Discounts don't move demand**: correlation between discount size and pieces sold is ≈ 0 (0.0018 in the current selection, 0.0024 across the full year).\n",
                     "* **Weekday spread is small**: pieces sold *per day* by weekday differ by only ~2%.\n"
