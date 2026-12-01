@@ -1,4 +1,8 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # DBTITLE 1,Header
 # MAGIC %md
 # MAGIC # Delta Run Verification Notebook (post-run checks on the delta files)
